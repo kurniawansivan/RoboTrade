@@ -13,10 +13,11 @@ Classes: 0 = down (short), 1 = flat (no trade), 2 = up (long)
 import logging
 import os
 
+import numpy as np
 import pandas as pd
 
 from data.features import ML_FEATURE_COLS, build_ml_features
-from strategy.base import Strategy
+from strategy.base import FLAT, LONG, SHORT, Strategy
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,6 @@ class MLStrategy(Strategy):
     def __init__(self) -> None:
         self._model = None
         self._model_path: str | None = None
-        self._last_signal_ts: dict[str, pd.Timestamp] = {}
 
     def _load_model(self, model_path: str):
         """Lazy-load model once; reload if path changed (hot-swap retrained model)."""
@@ -44,64 +44,34 @@ class MLStrategy(Strategy):
         logger.info("ML model loaded", extra={"model_path": model_path})
         return booster
 
-    def _cooldown_ok(self, symbol, last_ts, cooldown_bars, tf_minutes=5) -> bool:
-        if symbol is None or cooldown_bars <= 0:
-            return True
-        prev = self._last_signal_ts.get(symbol)
-        if prev is None:
-            return True
-        try:
-            elapsed = (pd.Timestamp(last_ts) - pd.Timestamp(prev)).total_seconds() / 60.0
-            return elapsed >= cooldown_bars * tf_minutes
-        except Exception:
-            return True
-
-    def generate_signal(self, df: pd.DataFrame, config: dict, symbol: str | None = None) -> str | None:
+    def signals(self, df: pd.DataFrame, config: dict) -> pd.Series:
+        """
+        Predict every bar at once. Bars without enough ML warmup history (or with
+        no model available) get 0. Requires an `open_time` column for alignment.
+        """
+        flat = pd.Series(FLAT, index=df.index, dtype="int8")
         ml_cfg = config.get("ml", {})
         model_path = ml_cfg.get("model_path", "training/models/xgb_signal.json")
         threshold = float(ml_cfg.get("proba_threshold", 0.55))
 
         model = self._load_model(model_path)
-        if model is None:
-            return None
+        if model is None or df.empty:
+            return flat
 
         feat = build_ml_features(df)
         if feat.empty:
-            return None
-
-        x = feat[ML_FEATURE_COLS].iloc[[-1]]
-        bar_ts = feat.iloc[-1].get("open_time", "")
+            return flat
 
         try:
-            proba = model.predict_proba(x)[0]  # [p_down, p_flat, p_up]
+            proba = model.predict_proba(feat[ML_FEATURE_COLS])  # [p_down, p_flat, p_up]
         except Exception as exc:
             logger.error("ML predict failed", exc_info=exc)
-            return None
+            return flat
 
-        cls = int(proba.argmax())
-        conf = float(proba[cls])
-
-        if conf < threshold or cls == 1:   # class 1 = flat → no trade
-            return None
-
-        signal = "long" if cls == 2 else "short"
-
-        cooldown_bars = int(config.get("signal_cooldown_bars", 0))
-        if not self._cooldown_ok(symbol, bar_ts, cooldown_bars):
-            return None
-        if symbol is not None:
-            self._last_signal_ts[symbol] = pd.Timestamp(bar_ts)
-
-        logger.info(
-            "ML signal",
-            extra={
-                "symbol": symbol,
-                "signal": signal,
-                "confidence": round(conf, 3),
-                "proba_down": round(float(proba[0]), 3),
-                "proba_flat": round(float(proba[1]), 3),
-                "proba_up": round(float(proba[2]), 3),
-                "bar_ts": str(bar_ts),
-            },
-        )
-        return signal
+        cls = proba.argmax(axis=1)
+        conf = proba.max(axis=1)
+        # class 1 = flat → no trade; below threshold → no trade
+        sig = np.where(conf < threshold, FLAT, np.where(cls == 2, LONG, np.where(cls == 0, SHORT, FLAT)))
+        by_time = pd.Series(sig, index=pd.DatetimeIndex(feat["open_time"]))
+        aligned = by_time.reindex(pd.DatetimeIndex(df["open_time"])).fillna(FLAT).to_numpy()
+        return pd.Series(aligned, index=df.index, dtype="int8")

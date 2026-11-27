@@ -1,22 +1,24 @@
 """
-vectorbt backtest runner.
-Downloads historical OHLCV, computes features, runs backtest, prints metrics.
-Layer: backtest. No execution/risk imports (simulation only).
+Backtest runner. Downloads (or loads cached) OHLCV, computes features, runs the
+event-driven engine (backtest/engine.py) with the live strategy + risk code,
+and prints in-sample / out-of-sample metrics against the gate.
+Layer: backtest.
+
+Run: python -m backtest.run_backtest [since] [until]
 """
 
-import asyncio
 import logging
 import os
 from typing import Optional
 
 import ccxt
-import numpy as np
 import pandas as pd
-import vectorbt as vbt
 import yaml
 from dotenv import load_dotenv
 
+from backtest.engine import BacktestResult, Costs, simulate
 from data.features import compute_features
+from strategy.factory import make_strategy
 
 load_dotenv(dotenv_path="config/.env")
 logger = logging.getLogger(__name__)
@@ -104,129 +106,68 @@ def fetch_historical_rest(
     return df
 
 
-def build_signals(df: pd.DataFrame, strategy_config: dict) -> tuple[pd.Series, pd.Series]:
-    """
-    MACD histogram zero-cross + HTF trend + RSI + volume signals.
-    Returns (long_entries, short_entries) boolean Series.
-    """
-    rsi = df["rsi"]
-    vol = df["volume"]
-    vol_ma = vol.rolling(strategy_config["volume_ma_period"]).mean()
-
-    rsi_ob = strategy_config["rsi_overbought"]
-    rsi_os = strategy_config["rsi_oversold"]
-
-    vol_ok = vol > vol_ma
-
-    # EMA crossover on 5m (entry trigger)
-    ema_fast = df["ema_fast"] if "ema_fast" in df.columns else pd.Series(df["close"])
-    ema_slow = df["ema_slow"] if "ema_slow" in df.columns else pd.Series(df["close"])
-    cross_up = (ema_fast > ema_slow) & (ema_fast.shift(1) <= ema_slow.shift(1))
-    cross_dn = (ema_fast < ema_slow) & (ema_fast.shift(1) >= ema_slow.shift(1))
-
-    # MACD confirmation (histogram > 0 for longs, < 0 for shorts)
-    macd_hist = df["macd_hist"] if "macd_hist" in df.columns else pd.Series(0.0, index=df.index)
-    macd_bull = macd_hist > 0
-    macd_bear = macd_hist < 0
-
-    # 1h HTF filter — allow when not actively against us
-    htf = df["htf_trend"] if "htf_trend" in df.columns else pd.Series(0, index=df.index)
-    htf_bull = htf >= 0    # 1h not actively bearish (neutral OK for longs)
-    htf_bear = htf <= 0    # 1h not actively bullish (neutral OK for shorts)
-
-    long_entry = cross_up & (rsi < rsi_ob) & vol_ok & macd_bull & htf_bull
-    short_entry = cross_dn & (rsi > rsi_os) & vol_ok & macd_bear & htf_bear
-
-    return long_entry, short_entry
-
-
-def run_backtest(
-    df_features: pd.DataFrame,
-    strategy_config: dict,
-    risk_config: dict,
-    init_cash: float = 1000.0,
-) -> dict:
-    """
-    Run vectorbt backtest on feature DataFrame.
-    Returns dict of metrics: sharpe, max_drawdown, win_rate, profit_factor, total_return.
-    """
-    # Use numpy arrays throughout — avoids vectorbt index broadcast issues
-    price = df_features["close"].values
-    open_time = pd.DatetimeIndex(df_features["open_time"])
-    long_entry_arr, short_entry_arr = build_signals(df_features, strategy_config)
-    long_entry_np = long_entry_arr.values
-    short_entry_np = short_entry_arr.values
-
-    # ATR-based dynamic SL/TP (fraction of price)
-    atr_np = df_features["atr"].values
-    sl_mult: float = risk_config["atr_sl_multiplier"]
-    rr: float = risk_config["reward_risk_ratio"]
-    sl_stop_np = (atr_np * sl_mult) / price
-    tp_stop_np = (atr_np * sl_mult * rr) / price
-
-    price_s = pd.Series(price, index=open_time)
-
-    # vectorbt portfolio simulation — long-only first pass (Phase 2 rule-based)
-    pf = vbt.Portfolio.from_signals(
-        close=price_s,
-        entries=pd.Series(long_entry_np, index=open_time),
-        exits=pd.Series(short_entry_np, index=open_time),
-        sl_stop=pd.Series(sl_stop_np, index=open_time),
-        tp_stop=pd.Series(tp_stop_np, index=open_time),
-        init_cash=init_cash,
-        fees=0.0006,        # Bitget taker fee 0.06%
-        slippage=0.0002,    # estimated slippage
-        freq="5min",
+def run_backtest(df_features: pd.DataFrame, config: dict) -> BacktestResult:
+    """Simulate the configured live strategy on precomputed features."""
+    strategy = make_strategy(config["strategy"].get("type", "rule_based"))
+    return simulate(
+        df_features,
+        strategy,
+        config,
+        Costs.from_config(config),
+        initial_equity=float(config["backtest"]["initial_equity"]),
+        symbol=config["exchange"]["symbol"],
     )
 
-    stats = pf.stats()
-    total_ret = float(stats.get("Total Return [%]", 0.0))
-    sharpe = float(stats.get("Sharpe Ratio", 0.0))
-    max_dd = float(stats.get("Max Drawdown [%]", 100.0))
-    win_rate_raw = stats.get("Win Rate [%]", 0.0)
-    win_rate = float(win_rate_raw) if not pd.isna(win_rate_raw) else 0.0
-    profit_factor_raw = stats.get("Profit Factor", 0.0)
-    profit_factor = float(profit_factor_raw) if not pd.isna(profit_factor_raw) else 0.0
 
-    return {
-        "sharpe": round(sharpe, 3),
-        "max_drawdown_pct": round(max_dd, 2),
-        "win_rate_pct": round(win_rate, 2),
-        "profit_factor": round(profit_factor, 3),
-        "total_return_pct": round(total_ret, 2),
-        "n_trades": int(pf.stats().get("Total Trades", 0)),
-        "portfolio": pf,
-    }
+def gate_passes(summary: dict, config: dict) -> bool:
+    bt = config["backtest"]
+    return (
+        summary["n_trades"] > 0
+        and summary["avg_r"] > float(bt["gate_min_avg_r"])
+        and summary["max_drawdown_pct"] <= float(bt["gate_max_drawdown_pct"])
+    )
 
 
-def print_metrics(metrics: dict, label: str = "") -> None:
+def print_metrics(summary: dict, label: str = "") -> None:
     prefix = f"[{label}] " if label else ""
     print(f"\n{prefix}=== Backtest Results ===")
-    print(f"  Sharpe Ratio    : {metrics['sharpe']}")
-    print(f"  Max Drawdown    : {metrics['max_drawdown_pct']}%")
-    print(f"  Win Rate        : {metrics['win_rate_pct']}%")
-    print(f"  Profit Factor   : {metrics['profit_factor']}")
-    print(f"  Total Return    : {metrics['total_return_pct']}%")
-    print(f"  # Trades        : {metrics['n_trades']}")
+    print(f"  # Trades        : {summary['n_trades']}")
+    print(f"  Win Rate        : {summary['win_rate_pct']}%")
+    print(f"  Avg R / trade   : {summary['avg_r']:+.3f}  (after fees + slippage)")
+    print(f"  Profit Factor   : {summary['profit_factor']}")
+    print(f"  Total Return    : {summary['total_return_pct']}%")
+    print(f"  Max Drawdown    : {summary['max_drawdown_pct']}%")
+    print(f"  Sharpe (daily)  : {summary['sharpe']}")
+    print(f"  Fees paid       : ${summary['fees_paid']}")
+    print(f"  Avg R by year   : {summary['avg_r_by_year']}")
 
-    gate_sharpe = metrics["sharpe"] >= 0.3      # realistic for rule-based trend-follow
-    gate_pf = metrics["profit_factor"] >= 1.0   # must have positive expectancy
-    gate_dd = metrics["max_drawdown_pct"] <= 20.0
-    print(f"\n  Gate: Sharpe ≥ 0.3       → {'PASS ✓' if gate_sharpe else 'FAIL ✗'}  (realistic for rule-based trend-following)")
-    print(f"  Gate: Profit Factor ≥ 1.0 → {'PASS ✓' if gate_pf else 'FAIL ✗'}")
-    print(f"  Gate: MaxDD ≤ 20%         → {'PASS ✓' if gate_dd else 'FAIL ✗'}")
-    print(f"  Overall: {'PASS — ready for Phase 3' if gate_sharpe and gate_pf and gate_dd else 'FAIL — tune strategy before proceeding'}")
+
+def split_features(df_features: pd.DataFrame, train_end: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Split AFTER computing features on the full history: indicators are
+    backward-looking, so this avoids re-warming EMAs at the boundary without lookahead.
+    """
+    cutoff = pd.Timestamp(train_end, tz="UTC")
+    ts = pd.to_datetime(df_features["open_time"], utc=True)
+    return (
+        df_features[ts < cutoff].reset_index(drop=True),
+        df_features[ts >= cutoff].reset_index(drop=True),
+    )
 
 
 if __name__ == "__main__":
     import sys
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    import warnings
+
+    warnings.filterwarnings("ignore")
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    logging.getLogger("risk.manager").setLevel(logging.ERROR)  # per-trade approvals are noise here
     config = load_config()
 
-    since = sys.argv[1] if len(sys.argv) > 1 else "2023-01-01"
-    until = sys.argv[2] if len(sys.argv) > 2 else "2025-01-01"
+    since = sys.argv[1] if len(sys.argv) > 1 else "2022-01-01"
+    until = sys.argv[2] if len(sys.argv) > 2 else "2025-06-01"
 
-    print(f"Fetching {config['exchange']['symbol']} {config['exchange']['timeframe']} from {since} to {until}…")
+    print(f"Loading {config['exchange']['symbol']} {config['exchange']['timeframe']} from {since} to {until}…")
     df_raw = fetch_historical_rest(
         symbol=config["exchange"]["symbol"],
         timeframe=config["exchange"]["timeframe"],
@@ -234,10 +175,19 @@ if __name__ == "__main__":
         until_str=until,
         sandbox=False,  # historical REST works on live endpoint
     )
-    print(f"Downloaded {len(df_raw)} candles.")
-
     df_feat = compute_features(df_raw, config["strategy"])
-    print(f"Features computed, {len(df_feat)} usable bars after warmup.")
+    print(f"{len(df_feat)} usable bars after warmup. Strategy: {config['strategy']['type']}/{config['strategy'].get('mode')}")
 
-    metrics = run_backtest(df_feat, config["strategy"], config["risk"])
-    print_metrics(metrics)
+    train_end = str(config["backtest"]["train_end"])
+    df_is, df_oos = split_features(df_feat, train_end)
+    print_metrics(run_backtest(df_is, config).summary(), f"IN-SAMPLE < {train_end}")
+    oos = run_backtest(df_oos, config).summary()
+    print_metrics(oos, f"OUT-OF-SAMPLE >= {train_end}")
+
+    ok = gate_passes(oos, config)
+    print(
+        f"\n  Gate (OOS avg R > {config['backtest']['gate_min_avg_r']}, "
+        f"MaxDD <= {config['backtest']['gate_max_drawdown_pct']}%): "
+        f"{'PASS ✓ — eligible for testnet paper trading' if ok else 'FAIL ✗ — do not trade this config'}"
+    )
+    sys.exit(0 if ok else 1)

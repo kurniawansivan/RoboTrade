@@ -57,6 +57,7 @@ class RiskManager:
         config: dict,
         min_qty: float = 0.001,
         min_notional: float = _DEFAULT_MIN_NOTIONAL_USD,
+        available_margin: Optional[float] = None,
     ) -> Optional[TradeSpec]:
         """
         Returns TradeSpec if trade approved, None if rejected.
@@ -65,11 +66,12 @@ class RiskManager:
             signal:           'long' | 'short'
             price:            current mid price (USD)
             atr:              ATR value from feature df
-            balance:          current account balance (USD)
-            day_start_balance: balance at UTC 00:00 today
+            balance:          current account EQUITY (USD) — drawdown + sizing base
+            day_start_balance: equity at UTC 00:00 today
             config:           full config dict (risk + exchange sections)
             min_qty:          minimum contract quantity from exchange
             min_notional:     minimum USD notional from exchange
+            available_margin: free margin (USD) for the margin check; defaults to balance
         """
         risk_cfg = config["risk"]
         max_dd: float = risk_cfg["max_daily_drawdown"]
@@ -168,12 +170,13 @@ class RiskManager:
 
         # Margin check: notional / leverage must not exceed available balance
         required_margin = notional / leverage
-        if required_margin > balance * 0.95:  # leave 5% buffer for fees
+        free_margin = balance if available_margin is None else available_margin
+        if required_margin > free_margin * 0.95:  # leave 5% buffer for fees
             logger.warning(
                 "insufficient margin",
                 extra={
                     "required_margin": required_margin,
-                    "balance": balance,
+                    "available_margin": free_margin,
                     "notional": notional,
                     "leverage": leverage,
                 },

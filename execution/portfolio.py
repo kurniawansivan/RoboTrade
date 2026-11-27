@@ -14,8 +14,10 @@ import redis.asyncio as aioredis
 logger = logging.getLogger(__name__)
 
 _POSITIONS_KEY = "positions:{symbol}"
-_BALANCE_KEY = "balance"
-_DAY_START_KEY = "balance:day_start"
+_BALANCE_KEY = "balance"  # available margin (free to open new positions)
+_EQUITY_KEY = "balance:equity"  # account equity: wallet + margin in use + uPnL
+# Equity-based day start. New key name so a stale available-based value is ignored.
+_DAY_START_KEY = "balance:day_start_equity"
 _DAILY_PNL_KEY = "pnl:daily"
 
 
@@ -25,49 +27,68 @@ async def sync_balance(
     symbol: str,
 ) -> float:
     """
-    Fetch USDT balance from exchange, store in Redis.
-    Returns current balance in USD.
+    Fetch USDT futures balance, store equity + available margin in Redis.
+    Returns equity in USD.
+
+    Equity (ccxt `total` = Bitget accountEquity) does not drop when margin is
+    locked by an open position, so it is the right base for the drawdown gate
+    and risk sizing. Available (ccxt `free` = maxTransferOut) is only for the
+    margin check.
     """
     try:
         balance_data = await exchange.fetch_balance({"type": "swap", "productType": "USDT-FUTURES"})
-        info_list = balance_data.get("info", [])
-        if info_list and isinstance(info_list, list):
-            usdt = float(info_list[0].get("available", 0.0))
-        else:
-            usdt = float(balance_data.get("USDT", {}).get("free", 0.0) or 0.0)
-        await redis_client.set(_BALANCE_KEY, str(usdt))
-        logger.debug("balance synced", extra={"usdt": usdt})
-        return usdt
+        usdt = balance_data.get("USDT", {}) or {}
+        available = float(usdt.get("free") or 0.0)
+        equity = float(usdt.get("total") or 0.0)
+        if equity <= 0 < available:
+            logger.error("equity missing from balance response — falling back to available")
+            equity = available
+        await redis_client.set(_EQUITY_KEY, str(equity))
+        await redis_client.set(_BALANCE_KEY, str(available))
+        logger.debug("balance synced", extra={"equity": equity, "available": available})
+        return equity
     except Exception as exc:
         logger.error("balance sync failed", exc_info=exc)
         return 0.0
 
 
 async def get_balance(redis_client: aioredis.Redis) -> float:
-    """Read balance from Redis cache."""
+    """Available margin (USD) from Redis cache."""
     raw = await redis_client.get(_BALANCE_KEY)
     return float(raw) if raw else 0.0
 
 
+async def get_equity(redis_client: aioredis.Redis) -> float:
+    """Account equity (USD) from Redis cache."""
+    raw = await redis_client.get(_EQUITY_KEY)
+    return float(raw) if raw else 0.0
+
+
+def _seconds_to_utc_midnight() -> int:
+    import datetime
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    midnight = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(int((midnight - now).total_seconds()), 1)
+
+
+async def claim_once_today(redis_client: aioredis.Redis, name: str) -> bool:
+    """True the first time `name` is claimed in the current UTC day, else False."""
+    return bool(await redis_client.set(f"once_today:{name}", "1", nx=True, ex=_seconds_to_utc_midnight()))
+
+
 async def init_day_start_balance(redis_client: aioredis.Redis) -> None:
     """
-    Set day-start balance at UTC midnight (or first run of the day).
+    Set day-start equity at UTC midnight (or first run of the day).
     Only sets if not already set today.
     """
     existing = await redis_client.get(_DAY_START_KEY)
     if existing is None:
-        balance = await get_balance(redis_client)
-        if balance > 0:
-            await redis_client.set(_DAY_START_KEY, str(balance))
-            # Expire at next UTC midnight
-            import datetime
-            now = datetime.datetime.utcnow()
-            midnight = (now + datetime.timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            ttl_secs = int((midnight - now).total_seconds())
-            await redis_client.expire(_DAY_START_KEY, ttl_secs)
-            logger.info("day-start balance set", extra={"balance": balance, "ttl_secs": ttl_secs})
+        equity = await get_equity(redis_client)
+        if equity > 0:
+            ttl_secs = _seconds_to_utc_midnight()
+            await redis_client.set(_DAY_START_KEY, str(equity), ex=ttl_secs)
+            logger.info("day-start equity set", extra={"equity": equity, "ttl_secs": ttl_secs})
 
 
 async def get_day_start_balance(redis_client: aioredis.Redis) -> float:

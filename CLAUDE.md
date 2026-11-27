@@ -38,7 +38,8 @@ bitget-bot/
 │   ├── order_manager.py     # place/cancel/track orders
 │   └── portfolio.py         # positions, PnL, balance
 ├── backtest/
-│   ├── run_backtest.py      # vectorbt runner
+│   ├── engine.py            # event-driven sim (live strategy + RiskManager + costs)
+│   ├── run_backtest.py      # IS/OOS runner + gate
 │   └── walk_forward.py      # walk-forward validation
 ├── training/
 │   ├── train_ml.py
@@ -84,8 +85,8 @@ atr_sl_multiplier: 1.5 | reward_risk_ratio: 2.0
 - Grafana: localhost:3000, admin/admin
 
 ## Conventions
-- All strategy classes inherit from `strategy/base.py` `Strategy`
-- Signal returns: `'long'` | `'short'` | `None`
+- All strategy classes inherit from `strategy/base.py` `Strategy` and implement vectorized `signals(df, cfg) -> Series[1/-1/0]`; live uses `generate_signal()` (last bar). Strategies are stateless.
+- Backtest must go through `backtest/engine.py` (same strategy + RiskManager as live). Gate = OOS avg R > 0 after costs, DD ≤ 20%.
 - Risk manager must approve every signal before order submission
 - All orders logged to DB with timestamps, fills, slippage
 - `.env` holds secrets — never commit; use `python-dotenv`

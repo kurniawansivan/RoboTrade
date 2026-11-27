@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import ccxt.pro as ccxtpro
 import pandas as pd
@@ -20,6 +20,9 @@ from data.storage import upsert_candles
 
 load_dotenv(dotenv_path="config/.env")
 logger = logging.getLogger(__name__)
+
+# Closed bars refetched via REST on each bar close (covers short WS gaps).
+_CLOSE_REFETCH_BARS = 5
 
 
 def _build_exchange(config: dict, sandbox: bool) -> ccxtpro.Exchange:
@@ -68,17 +71,69 @@ async def _push_to_redis(
     logger.debug("redis cache updated", extra={"key": key, "rows": len(payload)})
 
 
+Candle = list[float]  # [ts_ms, open, high, low, close, volume]
+
+
+def advance_bar_state(
+    forming: Candle | None, updates: list[Candle]
+) -> tuple[Candle | None, list[Candle]]:
+    """
+    Fold WebSocket candle updates into (forming_bar, newly_closed_bars).
+
+    ccxt.pro returns only the candles updated since the previous call (often 1),
+    so a bar is known to be closed only when a candle with a later timestamp
+    arrives. Updates older than the forming bar are ignored.
+    """
+    closed: list[Candle] = []
+    for c in sorted(updates, key=lambda x: x[0]):
+        if forming is None or c[0] == forming[0]:
+            forming = list(c)
+        elif c[0] > forming[0]:
+            closed.append(forming)
+            forming = list(c)
+    return forming, closed
+
+
+def _candles_to_df(candles: list[Candle]) -> pd.DataFrame:
+    df = pd.DataFrame(candles, columns=["ts", "open", "high", "low", "close", "volume"])
+    df["open_time"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+    return df.drop(columns=["ts"])
+
+
+async def _closed_bars_df(
+    exchange: ccxtpro.Exchange,
+    symbol: str,
+    timeframe: str,
+    ws_closed: list[Candle],
+    forming_ts_ms: int,
+) -> pd.DataFrame:
+    """
+    Final values for just-closed bars. Prefer exchange REST (authoritative final
+    OHLCV, also back-fills small gaps); fall back to last WebSocket values.
+    """
+    try:
+        rest = await fetch_historical(exchange, symbol, timeframe, limit=_CLOSE_REFETCH_BARS)
+        cutoff = pd.Timestamp(forming_ts_ms, unit="ms", tz="UTC")
+        rest = rest[rest["open_time"] < cutoff]
+        if not rest.empty:
+            return rest.reset_index(drop=True)
+        logger.error("REST close refetch returned no closed bars", extra={"symbol": symbol})
+    except (ccxtpro.NetworkError, ccxtpro.ExchangeError) as exc:
+        logger.error("REST close refetch failed, using WS values", exc_info=exc, extra={"symbol": symbol})
+    return _candles_to_df(ws_closed)
+
+
 async def run_ws_loop(
     engine: Engine,
     redis_client: aioredis.Redis,
     config: dict,
     strategy_config: dict,
-    on_candle: Optional[callable] = None,
+    on_candle: Optional[Callable[[str, pd.DataFrame], Awaitable[None]]] = None,
     symbol_override: Optional[str] = None,
 ) -> None:
     """
-    Main WebSocket loop. Streams closed candles, persists to DB + Redis,
-    then calls on_candle(symbol, df_with_features) if provided.
+    Main WebSocket loop. Calls on_candle(symbol, df_with_features) exactly once
+    per closed bar, after persisting it to DB + Redis.
 
     symbol_override: use this symbol instead of config["exchange"]["symbol"].
     Runs indefinitely. Caller should wrap in asyncio.run() + signal handling.
@@ -97,57 +152,48 @@ async def run_ws_loop(
     )
 
     try:
-        # Warm up: load last `cache_size` historical candles
-        hist_df = await fetch_historical(exchange, symbol, timeframe, limit=cache_size)
+        # Warm up from REST. Last REST row is the still-forming bar: keep it as
+        # WS state, never persist it as closed.
+        hist_df = await fetch_historical(exchange, symbol, timeframe, limit=cache_size + 1)
+        forming: Candle | None = None
+        if not hist_df.empty:
+            last = hist_df.iloc[-1]
+            forming = [
+                float(last["open_time"].value // 1_000_000),
+                float(last["open"]), float(last["high"]), float(last["low"]),
+                float(last["close"]), float(last["volume"]),
+            ]
+            hist_df = hist_df.iloc[:-1]
         upsert_candles(engine, hist_df, symbol, timeframe)
         await _push_to_redis(redis_client, symbol, timeframe, hist_df, cache_size)
-        logger.info("warmup complete", extra={"rows": len(hist_df)})
+        df_cache = hist_df.tail(cache_size).reset_index(drop=True)
+        logger.info("warmup complete", extra={"symbol": symbol, "rows": len(hist_df)})
 
         while True:
             try:
-                candles = await exchange.watch_ohlcv(symbol, timeframe)
-                # ccxt returns list of [ts, o, h, l, c, v]; last bar is current (open)
-                # We process only confirmed-closed bars (all but last)
-                if len(candles) < 2:
+                updates = await exchange.watch_ohlcv(symbol, timeframe)
+                if not updates:
+                    continue
+                await redis_client.set(f"live_price:{symbol}", str(float(updates[-1][4])))
+
+                forming, ws_closed = advance_bar_state(forming, updates)
+                if not ws_closed or forming is None:
                     continue
 
-                # Write live price (current open bar) to Redis on every WS tick
-                live_price = float(candles[-1][4])  # index 4 = close of current bar
-                await redis_client.set(f"live_price:{symbol}", str(live_price))
-
-                closed_candles = candles[:-1]
-                df_new = pd.DataFrame(
-                    closed_candles,
-                    columns=["ts", "open", "high", "low", "close", "volume"],
-                )
-                df_new["open_time"] = pd.to_datetime(df_new["ts"], unit="ms", utc=True)
-                df_new = df_new.drop(columns=["ts"])
-
+                df_new = await _closed_bars_df(exchange, symbol, timeframe, ws_closed, int(forming[0]))
                 upsert_candles(engine, df_new, symbol, timeframe)
-
-                # Refresh full cache from DB latest rows
-                # Use Redis cache + new rows for feature computation (avoid DB round-trip)
-                redis_key = f"candles:{symbol}:{timeframe}"
-                cached_raw = await redis_client.get(redis_key)
-                if cached_raw:
-                    cached_list = json.loads(cached_raw)
-                    df_cache = pd.DataFrame(cached_list)
-                    df_cache["open_time"] = pd.to_datetime(df_cache["open_time"], utc=True)
-                    df_combined = (
-                        pd.concat([df_cache, df_new])
-                        .drop_duplicates(subset="open_time")
-                        .sort_values("open_time")
-                        .tail(cache_size)
-                        .reset_index(drop=True)
-                    )
-                else:
-                    df_combined = df_new
-
-                await _push_to_redis(redis_client, symbol, timeframe, df_combined, cache_size)
+                df_cache = (
+                    pd.concat([df_cache, df_new])
+                    .drop_duplicates(subset="open_time", keep="last")
+                    .sort_values("open_time")
+                    .tail(cache_size)
+                    .reset_index(drop=True)
+                )
+                await _push_to_redis(redis_client, symbol, timeframe, df_cache, cache_size)
 
                 if on_candle is not None:
                     try:
-                        features_df = compute_features(df_combined, strategy_config)
+                        features_df = compute_features(df_cache, strategy_config)
                         await on_candle(symbol, features_df)
                     except Exception as exc:
                         logger.error(

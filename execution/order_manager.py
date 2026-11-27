@@ -43,6 +43,16 @@ async def place_bracket_order(
     except Exception:
         sl_px, tp_px = spec.sl, spec.tp
 
+    # Exchange amount is in contracts; truncate to the symbol's step so the
+    # submitted size never exceeds the risk manager's approved qty.
+    try:
+        amount = order_amount(exchange, symbol, spec.qty)
+    except Exception as exc:
+        logger.error("order amount precision failed", exc_info=exc, extra={"symbol": symbol, "qty": spec.qty})
+        return None
+    if amount is None:
+        return None
+
     bracket_params = {
         "reduceOnly": False,
         "stopLoss": {"triggerPrice": sl_px},
@@ -55,14 +65,14 @@ async def place_bracket_order(
             symbol=symbol,
             type="market",
             side=spec.side,
-            amount=spec.qty,
+            amount=amount,
             params=bracket_params,
         )
         sl_pct = abs(spec.entry - sl_px) / spec.entry * 100
         tp_pct = abs(tp_px - spec.entry) / spec.entry * 100
         logger.info(
-            "entry+bracket placed | %s %s qty=%s entry=%s SL=%s (-%.2f%%) TP=%s (+%.2f%%) RR=%.1f",
-            symbol, spec.side, spec.qty, spec.entry, sl_px, sl_pct, tp_px, tp_pct,
+            "entry+bracket placed | %s %s amount=%s entry=%s SL=%s (-%.2f%%) TP=%s (+%.2f%%) RR=%.1f",
+            symbol, spec.side, amount, spec.entry, sl_px, sl_pct, tp_px, tp_pct,
             (tp_pct / sl_pct if sl_pct else 0),
         )
     except Exception as exc:
@@ -119,6 +129,25 @@ async def place_bracket_order(
         logger.error("trade DB log failed", exc_info=exc)
 
     return entry_order
+
+
+def order_amount(exchange, symbol: str, qty: float) -> Optional[float]:
+    """
+    Convert base-currency qty to an exchange order amount (contracts), truncated
+    to the symbol's amount precision. None if the result is below the exchange
+    minimum (caller must not trade).
+    """
+    market = exchange.market(symbol)
+    contract_size = float(market.get("contractSize") or 1.0)
+    amount = float(exchange.amount_to_precision(symbol, qty / contract_size))
+    min_amount = float(((market.get("limits") or {}).get("amount") or {}).get("min") or 0.0)
+    if amount <= 0 or amount < min_amount:
+        logger.error(
+            "order amount below exchange minimum after precision — not trading",
+            extra={"symbol": symbol, "qty": qty, "amount": amount, "min_amount": min_amount},
+        )
+        return None
+    return amount
 
 
 async def _confirm_protection(exchange, symbol: str, spec: TradeSpec) -> None:

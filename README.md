@@ -212,7 +212,8 @@ RoboTrade/
 │   ├── order_manager.py     # bracket orders, emergency close, kill switch
 │   └── portfolio.py         # balance + position sync → Redis
 ├── backtest/
-│   ├── run_backtest.py      # vectorbt runner with gate check
+│   ├── engine.py            # event-driven sim: live strategy + RiskManager, fees, slippage
+│   ├── run_backtest.py      # IS/OOS runner with gate check
 │   ├── walk_forward.py      # 12m train / 3m test sliding window
 │   └── tune_params.py       # parameter sweep with IS/OOS split
 ├── monitoring/
@@ -246,27 +247,30 @@ Expected: **22 passed**.
 
 ```bash
 # Single backtest (2023–2025)
-python backtest/run_backtest.py 2023-01-01 2025-01-01
+python -m backtest.run_backtest 2022-01-01 2025-06-01
 
-# Walk-forward validation (2022–2025, 4 folds)
-python backtest/walk_forward.py 2022-01-01 2025-06-01
+# Walk-forward validation (12m train / 3m test, 3m step)
+python -m backtest.walk_forward 2022-01-01 2025-06-01
 
 # Parameter sweep
-python backtest/tune_params.py
+python -m backtest.tune_params   # curve-fitting risk — confirm any winner with walk_forward
 ```
 
-### Current backtest results (rule-based, 2023–2025)
+The backtest runs the **same** strategy (`Strategy.signals`), `RiskManager` and
+entry cooldown as the live bot: signal on bar close → market entry next bar open,
+Bitget preset SL/TP, gap fills at open, SL assumed first when both hit in one bar,
+taker fees + slippage from `config.yaml → backtest`. Not modelled: funding, liquidation.
 
-| Metric | Value |
-|---|---|
-| Sharpe Ratio | 0.35 |
-| Max Drawdown | 4.41% |
-| Win Rate | 44.7% |
-| Profit Factor | 1.18 |
-| Total Return | +1.73% |
-| Strategy | EMA20/200 + 1h HTF + MACD |
+### Current results (BTC 5m, `trend_align`, live config) — 2026-11-27
 
-Walk-forward MaxDD across all folds: **≤ 1.6%** — capital protected in all market regimes.
+| Window | Trades | Win% | Avg R / trade | PF | Max DD |
+|---|---|---|---|---|---|
+| In-sample 2022–2023 | 1612 | 35.2 | −0.130 | 0.80 | 90% |
+| Out-of-sample 2024–2025.05 | 1161 | 35.2 | −0.132 | 0.82 | 82% |
+| Walk-forward (9 × 3m OOS folds) | — | — | −0.120 mean, 1/9 positive | — | 46% worst |
+
+**Gate: FAIL.** No edge after costs (0 slippage: −0.083R). Earlier vectorbt numbers
+tested a different, long-only signal and do not apply. Do not run this config live.
 
 ---
 

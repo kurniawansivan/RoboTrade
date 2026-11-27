@@ -107,11 +107,11 @@ def get_candles_from_redis() -> pd.DataFrame:
     return df
 
 def get_balance() -> float:
-    raw = r.get("balance")
+    raw = r.get("balance:equity") or r.get("balance")
     return float(raw) if raw else 0.0
 
 def get_day_start_balance() -> float:
-    raw = r.get("balance:day_start")
+    raw = r.get("balance:day_start_equity")
     return float(raw) if raw else 0.0
 
 def get_positions() -> list:

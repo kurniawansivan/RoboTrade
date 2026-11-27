@@ -27,8 +27,10 @@ from execution.order_manager import (
 )
 from execution.portfolio import (
     get_all_positions,
+    claim_once_today,
     get_balance,
     get_day_start_balance,
+    get_equity,
     has_open_position,
     run_position_monitor,
     sync_balance,
@@ -42,8 +44,9 @@ from monitoring.telegram_alerts import (
     alert_daily_summary,
     alert_error,
 )
+from risk.cooldown import EntryCooldown
 from risk.manager import RiskManager
-from strategy.rule_based import RuleBasedStrategy
+from strategy.factory import make_strategy
 
 load_dotenv(dotenv_path="config/.env")
 
@@ -66,14 +69,6 @@ def load_config() -> dict:
         except ValueError:
             logger.warning("invalid LEVERAGE env value: %s", lev_env)
     return cfg
-
-
-def _make_strategy(strategy_type: str):
-    """Factory: pick strategy implementation by config type."""
-    if strategy_type == "ml":
-        from strategy.ml_strategy import MLStrategy
-        return MLStrategy()
-    return RuleBasedStrategy()
 
 
 def _build_exchange(config: dict) -> ccxtpro.Exchange:
@@ -122,12 +117,21 @@ async def main() -> None:
     # ── Initial balance sync ───────────────────────────────────────────────
     await sync_balance(exchange, redis_client, symbols[0])
     await init_day_start_balance(redis_client)
-    balance = await get_balance(redis_client)
-    logger.info("initial balance", extra={"balance_usdt": balance, "symbols": symbols, "sandbox": sandbox})
+    logger.info(
+        "initial balance",
+        extra={
+            "equity_usdt": await get_equity(redis_client),
+            "available_usdt": await get_balance(redis_client),
+            "symbols": symbols,
+            "sandbox": sandbox,
+        },
+    )
 
     # ── Strategy + Risk ────────────────────────────────────────────────────
-    strategy = _make_strategy(config["strategy"].get("type", "rule_based"))
+    strategy = make_strategy(config["strategy"].get("type", "rule_based"))
     risk_manager = RiskManager()
+    cooldown = EntryCooldown()
+    timeframe: str = config["exchange"]["timeframe"]
 
     # Fetch per-symbol exchange limits + set leverage + force one-way position mode
     await exchange.load_markets()
@@ -220,8 +224,14 @@ async def main() -> None:
         if await has_open_position(redis_client, sym):
             return
 
+        bar_ts = last["open_time"]
+        if not cooldown.ready(sym, bar_ts, int(cfg["strategy"].get("signal_cooldown_bars", 0)), timeframe):
+            logger.info("entry cooldown active — skipping %s", sym)
+            return
+
         atr = float(last["atr"])
-        balance = await get_balance(redis_client)
+        equity = await get_equity(redis_client)
+        available = await get_balance(redis_client)
         day_start = await get_day_start_balance(redis_client)
         lims = sym_limits.get(sym, {"min_qty": 0.001, "min_notional": 5.0})
 
@@ -229,17 +239,20 @@ async def main() -> None:
             signal=signal_now,
             price=price,
             atr=atr,
-            balance=balance,
+            balance=equity,
             day_start_balance=day_start,
+            available_margin=available,
             config=cfg,
             min_qty=lims["min_qty"],
             min_notional=lims["min_notional"],
         )
         if spec is None:
             if day_start > 0:
-                dd = (day_start - balance) / day_start
-                if dd >= cfg["risk"]["max_daily_drawdown"]:
-                    await alert_drawdown_gate(balance, day_start, dd * 100)
+                dd = (day_start - equity) / day_start
+                if dd >= cfg["risk"]["max_daily_drawdown"] and await claim_once_today(
+                    redis_client, "drawdown_gate_alert"
+                ):
+                    await alert_drawdown_gate(equity, day_start, dd * 100)
             return
 
         logger.info(
@@ -254,6 +267,7 @@ async def main() -> None:
             strategy_type=cfg["strategy"]["type"],
         )
         if order:
+            cooldown.record(sym, bar_ts)
             # Store intended protection levels for the software-side stop safety net
             await redis_client.set(
                 f"protect:{sym.replace('/', '_')}",
@@ -403,7 +417,7 @@ async def main() -> None:
         await close_all_positions(exchange, sym)
 
     # Daily summary + stopped alert
-    final_balance = await get_balance(redis_client)
+    final_balance = await get_equity(redis_client)
     day_start_final = await get_day_start_balance(redis_client)
     await alert_daily_summary(final_balance, day_start_final, n_trades=0, sandbox=sandbox)
     await alert_bot_stopped("manual stop")

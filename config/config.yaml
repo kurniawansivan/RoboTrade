@@ -43,8 +43,17 @@ risk:
   max_open_positions: 3     # max concurrent positions across all symbols
 
 data:
-  candle_cache_size: 400   # must be > ema_slow (200) + indicator warmup (~50)
+  candle_cache_size: 1000  # ~83h of 5m: 1h EMA50 + 1h ADX need >50 1h bars. Bitget max 1000/request
   warmup_bars: 50
+
+backtest:
+  initial_equity: 1000
+  entry_fee: 0.0006       # Bitget taker (market entry). Maker ≈ 0.0002
+  exit_fee: 0.0006        # preset SL/TP trigger → market = taker
+  slippage: 0.0002        # adverse, per market fill
+  train_end: "2024-01-01" # in-sample before, out-of-sample from this date
+  gate_min_avg_r: 0.0     # OOS avg R per trade after costs must exceed this
+  gate_max_drawdown_pct: 20.0
 
 alerts:
   telegram_enabled: true

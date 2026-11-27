@@ -203,3 +203,36 @@ class TestApproveSignal:
         )
         assert spec is not None
         assert abs(spec.risk_usd - balance * 0.01) < 0.001
+
+
+class TestEquityBasedGate:
+    """balance = equity; available_margin = free margin (drops when positions open)."""
+
+    def _approve(self, rm: RiskManager, equity: float, day_start: float, available: float):  # type: ignore[no-untyped-def]
+        return rm.approve_signal(
+            signal="long",
+            price=100_000.0,
+            atr=200.0,
+            balance=equity,
+            day_start_balance=day_start,
+            config=BASE_CONFIG,
+            min_qty=0.0001,
+            min_notional=1.0,
+            available_margin=available,
+        )
+
+    def test_margin_locked_by_open_position_does_not_trip_gate(self, rm: RiskManager) -> None:
+        # equity flat on the day, 25% of it locked as margin → must still trade
+        assert self._approve(rm, equity=1000.0, day_start=1000.0, available=750.0) is not None
+
+    def test_real_equity_loss_trips_gate(self, rm: RiskManager) -> None:
+        assert self._approve(rm, equity=950.0, day_start=1000.0, available=950.0) is None
+
+    def test_margin_check_uses_available_not_equity(self, rm: RiskManager) -> None:
+        # notional ≈ 10/300*100k ≈ 3333 → margin ≈ 667 at 5×; only 100 free
+        assert self._approve(rm, equity=1000.0, day_start=1000.0, available=100.0) is None
+
+    def test_sizing_uses_equity(self, rm: RiskManager) -> None:
+        spec = self._approve(rm, equity=1000.0, day_start=1000.0, available=900.0)
+        assert spec is not None
+        assert spec.risk_usd == pytest.approx(10.0)

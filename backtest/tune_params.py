@@ -1,5 +1,7 @@
 """
-Parameter sweep to find EMA/RSI settings that pass backtest gate.
+Parameter sweep over EMA/RSI/RR on the event-driven engine.
+WARNING: sweeping many combos and picking the best OOS result is curve fitting.
+Treat a "winner" as a hypothesis; confirm with walk_forward.py before trading.
 Tests combinations on in-sample data, reports top 5 by Sharpe.
 Run: python backtest/tune_params.py
 """
@@ -85,8 +87,9 @@ if __name__ == "__main__":
             feat_is = _compute_features(df_is.reset_index(drop=True), s_cfg)
             feat_oos = _compute_features(df_oos.reset_index(drop=True), s_cfg)
 
-            m_is = run_backtest(feat_is, s_cfg, r_cfg)
-            m_oos = run_backtest(feat_oos, s_cfg, r_cfg)
+            run_cfg = {**config, "strategy": s_cfg, "risk": r_cfg}
+            m_is = run_backtest(feat_is, run_cfg).summary()
+            m_oos = run_backtest(feat_oos, run_cfg).summary()
 
             results.append({
                 "ema_fast": ema_fast,
@@ -101,8 +104,8 @@ if __name__ == "__main__":
                 "oos_trades": m_oos["n_trades"],
                 "oos_wr": m_oos["win_rate_pct"],
             })
-        except Exception as e:
-            pass
+        except Exception as exc:
+            logging.error("combo failed: ema %s/%s rsi_ob %s rr %s", ema_fast, ema_slow, rsi_ob, rr, exc_info=exc)
         done += 1
         if done % 10 == 0:
             print(f"  {done} combos tested…")
