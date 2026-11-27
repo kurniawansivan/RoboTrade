@@ -150,6 +150,33 @@ def order_amount(exchange, symbol: str, qty: float) -> Optional[float]:
     return amount
 
 
+async def update_stop_loss(exchange, symbol: str, side: str, stop: float, take_profit: float) -> bool:
+    """
+    Move the exchange-side position stop (Bitget position TP/SL), keeping the TP.
+    Callers must only tighten the stop. Returns True on success. On failure the
+    caller's software stop (protect key + soft-stop monitor) still enforces it.
+    """
+    try:
+        market = exchange.market(symbol)
+        await exchange.privateMixPostV2MixOrderPlacePosTpsl(
+            {
+                "symbol": market["id"],
+                "productType": "USDT-FUTURES",
+                "marginCoin": market.get("settleId") or "USDT",
+                "holdSide": "long" if side == "buy" else "short",
+                "stopLossTriggerPrice": exchange.price_to_precision(symbol, stop),
+                "stopLossTriggerType": "fill_price",
+                "stopSurplusTriggerPrice": exchange.price_to_precision(symbol, take_profit),
+                "stopSurplusTriggerType": "fill_price",
+            }
+        )
+        logger.info("exchange stop moved", extra={"symbol": symbol, "stop": stop, "tp": take_profit})
+        return True
+    except Exception as exc:
+        logger.error("exchange stop update FAILED — software stop still active", exc_info=exc, extra={"symbol": symbol})
+        return False
+
+
 async def _confirm_protection(exchange, symbol: str, spec: TradeSpec) -> None:
     """
     Read-only confirmation that the position carries preset SL/TP.

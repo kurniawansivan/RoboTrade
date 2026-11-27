@@ -12,6 +12,7 @@ import os
 import signal
 import sys
 
+import pandas as pd
 import redis.asyncio as aioredis
 import yaml
 from dotenv import load_dotenv
@@ -24,6 +25,7 @@ from execution.order_manager import (
     close_all_positions,
     close_position,
     place_bracket_order,
+    update_stop_loss,
 )
 from execution.portfolio import (
     get_all_positions,
@@ -46,6 +48,7 @@ from monitoring.telegram_alerts import (
 )
 from risk.cooldown import EntryCooldown
 from risk.manager import RiskManager
+from risk.trailing import next_live_stop, trailing_enabled
 from strategy.factory import make_strategy
 
 load_dotenv(dotenv_path="config/.env")
@@ -112,7 +115,6 @@ async def main() -> None:
 
     exchange = _build_exchange(config)
     symbols: list[str] = config["exchange"].get("symbols", [config["exchange"]["symbol"]])
-    max_positions: int = int(config["risk"].get("max_open_positions", 3))
 
     # ── Initial balance sync ───────────────────────────────────────────────
     await sync_balance(exchange, redis_client, symbols[0])
@@ -206,6 +208,8 @@ async def main() -> None:
             (signal_now or "none").upper(),
         )
 
+        await _trail_open_position(sym, df_features, cfg)
+
         if signal_now is None:
             return
 
@@ -216,6 +220,7 @@ async def main() -> None:
 
         # ── Total position cap across all symbols ──────────────────────────
         all_positions = await get_all_positions(redis_client, symbols)
+        max_positions = int(cfg["risk"]["max_open_positions"])
         if len(all_positions) >= max_positions:
             logger.info("max positions reached (%d), skipping %s", max_positions, sym)
             return
@@ -271,7 +276,15 @@ async def main() -> None:
             # Store intended protection levels for the software-side stop safety net
             await redis_client.set(
                 f"protect:{sym.replace('/', '_')}",
-                _json.dumps({"side": spec.side, "sl": spec.sl, "tp": spec.tp, "entry": spec.entry}),
+                _json.dumps(
+                    {
+                        "side": spec.side,
+                        "sl": spec.sl,
+                        "tp": spec.tp,
+                        "entry": spec.entry,
+                        "signal_bar_ts": str(bar_ts),
+                    }
+                ),
             )
             await alert_trade_opened(
                 signal=signal_now,
@@ -283,6 +296,33 @@ async def main() -> None:
                 risk_usd=spec.risk_usd,
                 symbol=sym,
             )
+
+    # ── Trailing stop: ratchet after each closed bar ─────────────────────────
+    async def _trail_open_position(sym: str, df_features, cfg: dict) -> None:
+        trailing_cfg = cfg["risk"].get("trailing") or {}
+        if not trailing_enabled(trailing_cfg) or not await has_open_position(redis_client, sym):
+            return
+        protect_key = f"protect:{sym.replace('/', '_')}"
+        raw = await redis_client.get(protect_key)
+        if not raw:
+            logger.error("open position without protect state — cannot trail %s", sym)
+            await alert_error(f"trailing {sym}", "open position has no protect state; trailing stop inactive")
+            return
+        prot = _json.loads(raw)
+        if "signal_bar_ts" not in prot:
+            return  # position opened before trailing was enabled
+        side = 1 if prot["side"] == "buy" else -1
+        entry_bar = pd.Timestamp(prot["signal_bar_ts"]) + pd.Timedelta(timeframe.replace("m", "min"))
+        since_entry = df_features[pd.to_datetime(df_features["open_time"], utc=True) >= entry_bar]
+        old = float(prot["sl"])
+        new = next_live_stop(side, old, since_entry, df_features, trailing_cfg)
+        if new == old:
+            return
+        prot["sl"] = new
+        await redis_client.set(protect_key, _json.dumps(prot))  # soft-stop enforces immediately
+        logger.info("trailing stop %s: %.6g → %.6g", sym, old, new)
+        if not await update_stop_loss(exchange, sym, prot["side"], new, float(prot["tp"])):
+            await alert_error(f"trailing {sym}", f"exchange stop update failed; software stop at {new:.6g} active")
 
     # ── Multi-symbol position monitor (syncs balance + every symbol's position) ──
     from execution.portfolio import sync_positions

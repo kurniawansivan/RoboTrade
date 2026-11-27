@@ -96,7 +96,7 @@ st.markdown("""
 
 # ── Fetch data from Redis ────────────────────────────────────────────────────
 def get_candles_from_redis() -> pd.DataFrame:
-    key = f"candles:{symbol}:5m"
+    key = f"candles:{symbol}:{config['exchange']['timeframe']}"
     raw = r.get(key)
     if not raw:
         return pd.DataFrame()

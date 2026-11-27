@@ -11,6 +11,9 @@ Fill model (mirrors live market entry + Bitget preset SL/TP trigger→market):
   - SL/TP are the absolute prices the risk manager computed from bar i close
   - bar opens beyond SL/TP (gap) → filled at that open
   - SL and TP both inside one bar → SL assumed first (pessimistic)
+  - risk.trailing enabled → TP only if trailing.tp_cap_r is set (entry ± cap × initial
+    risk distance, same as live bracket); after each bar closes the stop is ratcheted
+    via risk/trailing.trail_stop (new level applies from the NEXT bar)
   - exits fill with adverse slippage; fees charged on entry and exit notional
 Not modelled: funding payments, liquidation, partial fills, multi-symbol caps.
 """
@@ -23,6 +26,7 @@ import pandas as pd
 
 from risk.cooldown import EntryCooldown
 from risk.manager import RiskManager, TradeSpec
+from risk.trailing import trail_stop, trailing_enabled
 from strategy.base import LONG, SHORT, Strategy
 
 _SIGNAL_NAMES = {LONG: "long", SHORT: "short"}
@@ -99,6 +103,11 @@ def simulate(
     cooldown_bars = int(config["strategy"].get("signal_cooldown_bars", 0))
     risk = RiskManager()
     cooldown = EntryCooldown()
+    trailing_cfg: dict = config["risk"].get("trailing") or {}
+    trailing = trailing_enabled(trailing_cfg)
+    lookback = int(trailing_cfg.get("lookback", 1)) if trailing else 1
+    chan_low = pd.Series(lo).rolling(lookback, min_periods=1).min().to_numpy()
+    chan_high = pd.Series(h).rolling(lookback, min_periods=1).max().to_numpy()
 
     cash = initial_equity
     day_start = initial_equity
@@ -116,7 +125,9 @@ def simulate(
             pending = None
             side = 1 if spec.side == "buy" else -1
             fill = o[j] * (1 + side * costs.slippage)
-            pos = _Position(side, fill, spec.qty, spec.sl, spec.tp, spec.risk_usd, ts[j], i_sig)
+            # trailing without tp_cap_r → research mode, no TP; otherwise the risk manager's bracket TP
+            tp: Optional[float] = None if trailing and not trailing_cfg.get("tp_cap_r") else spec.tp
+            pos = _Position(side, fill, spec.qty, spec.sl, tp, spec.risk_usd, ts[j], i_sig, spec.sl, fill)
             cash -= fill * spec.qty * costs.entry_fee
             pos.fees += fill * spec.qty * costs.entry_fee
 
@@ -126,6 +137,14 @@ def simulate(
                 fill = exit_px * (1 - pos.side * costs.slippage)
                 cash += _close(pos, fill, reason or "", ts[j], costs, trades)
                 pos = None
+            elif trailing:
+                if pos.side == LONG:
+                    pos.extreme = max(pos.extreme, h[j])
+                    channel = chan_low[j]
+                else:
+                    pos.extreme = min(pos.extreme, lo[j])
+                    channel = chan_high[j]
+                pos.sl = trail_stop(pos.side, pos.sl, pos.extreme, atr[j], channel, trailing_cfg)
 
         eq_now = cash + (pos.unrealized(c[j]) if pos else 0.0)
         equity[j] = eq_now
@@ -162,10 +181,12 @@ class _Position:
     entry: float
     qty: float
     sl: float
-    tp: float
+    tp: Optional[float]  # None → trailing exit only
     risk_usd: float
     entry_time: pd.Timestamp
     signal_bar: int
+    initial_sl: float
+    extreme: float  # best price since entry (high for long, low for short)
     fees: float = 0.0
 
     def unrealized(self, price: float) -> float:
@@ -175,20 +196,20 @@ class _Position:
         if self.side == LONG:
             if op <= self.sl:
                 return op, "SL_GAP"
-            if op >= self.tp:
+            if self.tp is not None and op >= self.tp:
                 return op, "TP_GAP"
             if lo <= self.sl:
                 return self.sl, "SL"
-            if hi >= self.tp:
+            if self.tp is not None and hi >= self.tp:
                 return self.tp, "TP"
         else:
             if op >= self.sl:
                 return op, "SL_GAP"
-            if op <= self.tp:
+            if self.tp is not None and op <= self.tp:
                 return op, "TP_GAP"
             if hi >= self.sl:
                 return self.sl, "SL"
-            if lo <= self.tp:
+            if self.tp is not None and lo <= self.tp:
                 return self.tp, "TP"
         return None, None
 
@@ -207,8 +228,9 @@ def _close(pos: _Position, fill: float, reason: str, when: pd.Timestamp, costs: 
             "entry": pos.entry,
             "exit": fill,
             "qty": pos.qty,
-            "sl": pos.sl,
-            "tp": pos.tp,
+            "sl": pos.initial_sl,
+            "final_stop": pos.sl,
+            "tp": pos.tp if pos.tp is not None else float("nan"),
             "reason": reason,
             "fees": fees,
             "pnl": pnl,
@@ -219,5 +241,5 @@ def _close(pos: _Position, fill: float, reason: str, when: pd.Timestamp, costs: 
 
 
 def _empty_trades() -> pd.DataFrame:
-    cols = ["entry_time", "exit_time", "side", "entry", "exit", "qty", "sl", "tp", "reason", "fees", "pnl", "r_multiple"]
+    cols = ["entry_time", "exit_time", "side", "entry", "exit", "qty", "sl", "final_stop", "tp", "reason", "fees", "pnl", "r_multiple"]
     return pd.DataFrame({k: pd.Series(dtype="datetime64[ns, UTC]" if "time" in k else float) for k in cols})

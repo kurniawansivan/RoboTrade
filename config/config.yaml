@@ -8,10 +8,14 @@ exchange:
     - SOL/USDT:USDT
     - BNB/USDT:USDT
     - XRP/USDT:USDT
-  timeframe: 5m
+    - DOGE/USDT:USDT
+    - LINK/USDT:USDT
+    - AVAX/USDT:USDT
+  timeframe: 4h           # trend_breakout validated on 4h only (1h/5m failed the gate)
 
 strategy:
-  type: rule_based      # rule_based | ml
+  type: trend_breakout  # trend_breakout | rule_based | ml
+  donchian_lookback: 20 # trend_breakout: close beyond prior N-bar high/low + ema_slow filter
   mode: trend_align     # fresh_cross | trend_align  (trend_align fires far more often)
   ema_fast: 20
   ema_slow: 200
@@ -40,10 +44,14 @@ risk:
   atr_sl_multiplier: 2.0    # SL = 2× ATR (wider — survives 5m noise)
   min_sl_pct: 0.008         # SL floor: never tighter than 0.8% of price (covers fees+slippage)
   reward_risk_ratio: 2.0    # TP = 2× SL distance → min ~1.6% target, real edge after costs
-  max_open_positions: 3     # max concurrent positions across all symbols
+  max_open_positions: 4     # max concurrent positions across all symbols (≈4% equity at risk)
+  trailing:                 # stop ratchets after each closed bar; never loosens
+    type: chandelier        # none | chandelier | donchian
+    atr_mult: 3.0           # stop = best price since entry -/+ 3×ATR
+    tp_cap_r: 10.0          # bracket TP kept at 10R (rule: never naked); trailing does the real exit
 
 data:
-  candle_cache_size: 1000  # ~83h of 5m: 1h EMA50 + 1h ADX need >50 1h bars. Bitget max 1000/request
+  candle_cache_size: 540   # Bitget max per request for 4h; EMA200 warmup leaves ~340 usable bars
   warmup_bars: 50
 
 backtest:

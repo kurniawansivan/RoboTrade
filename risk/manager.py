@@ -117,6 +117,10 @@ class RiskManager:
         # take-profit is always a meaningful multiple of real trading cost.
         min_sl_pct: float = float(risk_cfg.get("min_sl_pct", 0.0) or 0.0)
         sl_distance = max(atr * sl_mult, price * min_sl_pct)
+        # With a trailing exit the bracket TP is a far cap (tp_cap_r × risk), not the target.
+        trailing_cfg = risk_cfg.get("trailing") or {}
+        if trailing_cfg.get("type", "none") != "none" and trailing_cfg.get("tp_cap_r"):
+            rr = float(trailing_cfg["tp_cap_r"])
         tp_distance = sl_distance * rr
 
         if signal == "long":

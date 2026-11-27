@@ -272,6 +272,26 @@ taker fees + slippage from `config.yaml → backtest`. Not modelled: funding, li
 **Gate: FAIL.** No edge after costs (0 slippage: −0.083R). Earlier vectorbt numbers
 tested a different, long-only signal and do not apply. Do not run this config live.
 
+### Current live strategy: 4h Donchian breakout + Chandelier trailing stop
+
+Pre-registered test, 8 coins pooled (Binance archive data, Bitget fees), OOS 2024–2025.05:
+
+| Variant | OOS trades | Win% | Break-even win% | Avg R IS | Avg R OOS | Coins + | WF folds + | Gate |
+|---|---|---|---|---|---|---|---|---|
+| **4h, Chandelier 3×ATR** | 641 | 38.8 | 32.7 | +0.073 | **+0.138** | 8/8 | 5/9 | PASS |
+| 4h, Donchian 10 exit | 659 | 34.1 | 28.9 | +0.176 | +0.128 | 8/8 | 3/9 | FAIL |
+| 4h, fixed 2R (control) | 736 | 37.6 | 34.6 | +0.062 | +0.092 | 7/8 | 5/9 | PASS |
+| 1h (all exits) | ~2600 | 33–37 | 32–36 | < 0 | +0.03–0.05 | 4–6/8 | 4–5/9 | FAIL |
+
+Robustness: all 9 neighbours (lookback 15/20/25 × ATR 2.5/3.0/3.5) positive IS and OOS.
+With the 10R TP cap used live: +0.148R. Expect long flat/losing stretches (≈ half of 3-month folds negative).
+
+```bash
+python -m backtest.research_trend               # 6 pre-registered variants
+python -m backtest.research_trend --robustness  # neighbourhood + cost checks
+python -m backtest.scan_symbols 2022-01-01 2025-06-01 BTC ETH SOL
+```
+
 ---
 
 ## Build Phases
