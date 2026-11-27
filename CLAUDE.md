@@ -153,7 +153,8 @@ For any change touching: risk/manager.py, order_manager.py, config defaults, lev
 Phases 0–4 built. 2026-11: old 5m `trend_align` failed the backtest gate (≈ −0.13R/trade after costs).
 Live switched to 4h `trend_breakout` + Chandelier trailing stop, which passed a pre-registered
 8-coin pooled test (`python -m backtest.research_trend`, `--robustness`): OOS +0.14R/trade, 8/8 coins
-positive, all parameter neighbours positive; walk-forward only ~5/9 folds positive.
+positive, all parameter neighbours positive. Extended 2020–2025: every year positive,
+walk-forward 13/17 folds positive (`python -m backtest.research_trend 2020-01-01 2025-06-01`).
 Next: 2+ weeks testnet paper trading. Verify `place-pos-tpsl` stop updates on testnet
 ("exchange stop moved" log). Bitget API is DNS-blocked on the dev network; research data comes
 from the Binance futures archive (`backtest/binance_archive.py`).

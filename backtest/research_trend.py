@@ -105,11 +105,24 @@ def robustness(base: dict, raw: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+# Common fold grid for all coins (3-month steps from here). Coins listed later just
+# have empty early folds, which are skipped.
+WF_ANCHOR = pd.Timestamp("2020-01-01", tz="UTC")
+
+
 def run_coin(coin: str, feat: pd.DataFrame, cfg: dict) -> CoinRun:
     df_is, df_oos = split_features(feat, str(cfg["backtest"]["train_end"]))
     r_is, r_oos = run_backtest(df_is, cfg), run_backtest(df_oos, cfg)
-    folds = run_walk_forward(feat, cfg, WFOConfig(min_trades=1))
+    folds = run_walk_forward(feat, cfg, WFOConfig(min_trades=1), anchor=WF_ANCHOR)
     return CoinRun(coin, r_is.trades, r_oos.trades, r_oos.summary(), folds)
+
+
+def _avg_r_by_year(trades: pd.DataFrame) -> dict[int, str]:
+    """Pooled avg R and trade count per calendar year of entry, e.g. {2022: '+0.12 (210)'}."""
+    if trades.empty:
+        return {}
+    g = trades.groupby(trades["entry_time"].dt.year)["r_multiple"]
+    return {int(y): f"{m:+.3f} ({n})" for y, m, n in zip(g.mean().index, g.mean(), g.size())}
 
 
 def pooled_report(name: str, runs: list[CoinRun], cfg: dict) -> dict:
@@ -158,6 +171,7 @@ def pooled_report(name: str, runs: list[CoinRun], cfg: dict) -> dict:
         "hold": str(hold).split(".")[0] if pd.notna(hold) else "-",
         "gate": "PASS" if passed else "FAIL",
         "_coin_r": coin_r,
+        "_year_r": _avg_r_by_year(pd.concat([is_, oos], ignore_index=True)),
     }
 
 
@@ -175,7 +189,9 @@ if __name__ == "__main__":
     pd.set_option("display.width", 250)
     if "--robustness" in sys.argv:
         table = robustness(base, raw)
-        print(table.drop(columns="_coin_r").to_string(index=False))
+        print(table.drop(columns=["_coin_r", "_year_r"]).to_string(index=False))
+        print("\n=== Pooled avg R per entry year (trades) ===")
+        print(pd.DataFrame({r["variant"]: r["_year_r"] for r in table.to_dict("records")}).T.to_string())
         neigh = table.iloc[:9]
         ok = bool((neigh["avgR_OOS"] > 0).all())
         print(f"\nRobust (all 9 neighbours pooled OOS avg R > 0): {'YES' if ok else 'NO'}")
@@ -192,7 +208,9 @@ if __name__ == "__main__":
     table = pd.DataFrame(rows)
     pd.set_option("display.width", 250)
     print("\n=== Pooled results, 8 coins, OOS from", base["backtest"]["train_end"], "===")
-    print(table.drop(columns="_coin_r").to_string(index=False))
+    print(table.drop(columns=["_coin_r", "_year_r"]).to_string(index=False))
+    print("\n=== Pooled avg R per entry year (trades) — IS + OOS ===")
+    print(pd.DataFrame({r["variant"]: r["_year_r"] for r in rows}).T.to_string())
     print("\n=== OOS avg R per coin ===")
     print(pd.DataFrame({r["variant"]: r["_coin_r"] for r in rows}).T.round(3).to_string())
     print("\nneed% = break-even win rate given avg win/loss size. hold = median holding time.")

@@ -46,10 +46,20 @@ def _window(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> pd.Data
     return df[(ts >= start) & (ts < end)].reset_index(drop=True)
 
 
-def run_walk_forward(df_features: pd.DataFrame, config: dict, wfo: Optional[WFOConfig] = None) -> list[FoldResult]:
+def run_walk_forward(
+    df_features: pd.DataFrame,
+    config: dict,
+    wfo: Optional[WFOConfig] = None,
+    anchor: Optional[pd.Timestamp] = None,
+) -> list[FoldResult]:
+    """
+    anchor: calendar start for the fold grid. Pass the same anchor for every
+    symbol so folds line up across symbols (needed for pooling); defaults to
+    this frame's first bar.
+    """
     wfo = wfo or WFOConfig()
     ts = pd.to_datetime(df_features["open_time"], utc=True)
-    start, end = ts.min(), ts.max()
+    start, end = (anchor if anchor is not None else ts.min()), ts.max()
 
     results: list[FoldResult] = []
     cursor = start

@@ -284,7 +284,14 @@ Pre-registered test, 8 coins pooled (Binance archive data, Bitget fees), OOS 202
 | 1h (all exits) | ~2600 | 33–37 | 32–36 | < 0 | +0.03–0.05 | 4–6/8 | 4–5/9 | FAIL |
 
 Robustness: all 9 neighbours (lookback 15/20/25 × ATR 2.5/3.0/3.5) positive IS and OOS.
-With the 10R TP cap used live: +0.148R. Expect long flat/losing stretches (≈ half of 3-month folds negative).
+With the 10R TP cap used live: +0.148R.
+
+**Extended history 2020-01 → 2025-05** (5.4 years, IS 2020–2023): live variant IS +0.134R,
+OOS +0.138R, walk-forward 13/17 three-month folds positive. Pooled avg R per entry year:
+2020 +0.25 · 2021 +0.11 · 2022 +0.10 · 2023 +0.12 · 2024 +0.13 · 2025 +0.17 — every year positive
+for all 9 parameter neighbours. 1.5× fees + 2× slippage: OOS +0.125R.
+Caveats: coin list chosen in 2026 (survivorship bias — no LUNA/FTT-style blow-ups),
+funding not modelled (≈ −0.02R/trade), Binance prices. Expect ~1 in 4 quarters negative.
 
 ```bash
 python -m backtest.research_trend               # 6 pre-registered variants
